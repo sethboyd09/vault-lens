@@ -9,10 +9,17 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
         python: ['3.9', '3.12', '3.13', '3.14']
+        exclude:
+          - os: ubuntu-latest
+            python: '3.9'
+        include:
+          # ubuntu-latest has no Python 3.9 builds any more
+          - os: ubuntu-22.04
+            python: '3.9'
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
           allow-prereleases: true
