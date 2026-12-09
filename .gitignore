@@ -12,3 +12,4 @@ build/
 dist/
 *.egg-info/
 .test-tmp/
+bench/results.json

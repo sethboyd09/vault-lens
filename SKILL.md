@@ -13,10 +13,12 @@ The tool reads files directly and never changes the vault.
 
 1. `stats` to check scope and note counts.
 2. `search --total` to check how broad a query is.
-3. `search --context` to locate useful notes with short snippets.
+3. `search --context` to locate useful notes with short snippets. If a snippet already shows the fact, stop here.
 4. `outline` to find headings and section sizes.
 5. `section` to read the relevant heading and its subsections.
 6. Use `read --offset` only when needed. Continue from the reported offset.
+
+For a note you already know is short (under about 4,000 characters), reading it whole costs about the same as these steps.
 
 ## Commands
 

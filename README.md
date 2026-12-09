@@ -73,6 +73,24 @@ Read [SKILL.md](SKILL.md), or copy it into a `vault-lens` skill folder for your 
 
 If the agent's sandbox cannot start your usual Python (the Codex sandbox on Windows blocks programs under `AppData\Local\Programs`), run the script with any Python the sandbox allows, such as the runtime the agent ships with. vault-lens needs only the standard library.
 
+## Token savings
+
+Measured with [bench/token_bench.py](bench/token_bench.py) on a real vault (549 notes): 200 lookups, each a random line from a random section of a random note, with the line's three longest words as the query.
+
+- **Without vault-lens:** grep for the words, then read the whole note that holds the line. This is generous: the agent is assumed to open the right note first.
+- **With vault-lens:** `search --context`, stopping if a snippet shows the line, otherwise `outline` then `section` (paging with `--offset` if needed).
+
+Tokens are estimated as characters / 4.
+
+| Note size | Lookups | Tokens without | Tokens with | Saved |
+|---|---|---|---|---|
+| Under 4K characters | 72 | about 860 | about 930 | **-8%** (costs a little more) |
+| 4K to 15K | 82 | about 2,340 | about 1,100 | **53%** |
+| Over 15K | 39 | about 9,950 | about 2,550 | **74%** |
+| **All** | 193 found of 200 | **3,330 average** | **1,330 average** | **60%** |
+
+vault-lens reached the line in 193 of 200 lookups; the 7 misses are left out of both averages. The savings come from large notes; on short notes the search snippets cost about as much as the note itself.
+
 ## Tested with
 
 | What | Result |
