@@ -132,19 +132,27 @@ class ScopeTests(VaultCase):
     def test_legacy_windows_reparse_detection(self):
         with patch.dict(vl.os.path.__dict__), patch.object(vl.os, "name", "nt"), \
              patch.object(vl.os.path, "islink", return_value=False), \
-             patch.object(vl.os, "lstat", return_value=SimpleNamespace(st_file_attributes=0x400)):
+             patch.object(vl.os, "lstat", return_value=SimpleNamespace(
+                 st_file_attributes=0x400, st_reparse_tag=0xA0000003)):
             vl.os.path.__dict__.pop("isjunction", None)
             self.assertTrue(vl.is_link("C:\\vault\\junction"))
+            vl.os.lstat.return_value.st_reparse_tag = 0x9000601A  # OneDrive online-only file
+            self.assertFalse(vl.is_link("C:\\vault\\cloud.md"))
             vl.os.lstat.return_value.st_file_attributes = 0
             self.assertFalse(vl.is_link("C:\\vault\\ordinary.md"))
 
     def test_legacy_windows_entry_reparse_detection(self):
         # Python < 3.12 DirEntry has no is_junction(); the cached reparse attribute decides.
-        entry = SimpleNamespace(is_symlink=lambda: False,
-                                stat=lambda follow_symlinks: SimpleNamespace(st_file_attributes=0x400))
+        def stat_with(attributes, tag):
+            return lambda follow_symlinks: SimpleNamespace(st_file_attributes=attributes,
+                                                           st_reparse_tag=tag)
+
+        entry = SimpleNamespace(is_symlink=lambda: False, stat=stat_with(0x400, 0xA0000003))
         with patch.object(vl.os, "name", "nt"):
-            self.assertTrue(vl.entry_is_link(entry))
-            entry.stat = lambda follow_symlinks: SimpleNamespace(st_file_attributes=0)
+            self.assertTrue(vl.entry_is_link(entry))  # junction
+            entry.stat = stat_with(0x400, 0x9000601A)  # OneDrive online-only: still a file
+            self.assertFalse(vl.entry_is_link(entry))
+            entry.stat = stat_with(0, 0)
             self.assertFalse(vl.entry_is_link(entry))
 
     def test_windows_extended_paths(self):
@@ -419,9 +427,9 @@ class CommandTests(VaultCase):
                 raise PermissionError("permission denied")
             return real_read(path)
 
-        commands = [("search", "needle"), ("changed",), ("tags",), ("read", "bad"),
-                    ("outline", "bad"), ("section", "bad", "Heading"), ("links", "bad"),
+        commands = [("search", "needle"), ("changed",), ("tags",),
                     ("backlinks", "good"), ("unresolved",), ("orphans",)]
+        targets = [("read", "bad"), ("outline", "bad"), ("section", "bad", "Heading"), ("links", "bad")]
         with patch.object(vl, "read_text", side_effect=read):
             for command in commands:
                 with self.subTest(command=command):
@@ -430,6 +438,12 @@ class CommandTests(VaultCase):
                     self.assertEqual(errors, "vault-lens: skipped bad.md: permission denied\n")
                     self.assertNotIn("bad.md", output)
                     self.assertNotIn("Missing", output)
+            # The note named on the command line is an error, not a silent empty answer.
+            for command in targets:
+                with self.subTest(command=command):
+                    code, output, errors = self.invoke(*command)
+                    self.assertEqual((code, output), (2, ""))
+                    self.assertEqual(errors, "vault-lens: cannot read bad.md: permission denied\n")
 
     def test_stat_error_and_warning_limit(self):
         for i in range(23):

@@ -60,7 +60,7 @@ class SkipWarnings:
         self.count += 1
         if self.count <= 20:
             # Error strings and filenames can themselves contain line separators.
-            reason = str(error).replace("\r", " ").replace("\n", " ")
+            reason = error_reason(error)
             path = str(path).replace("\r", " ").replace("\n", " ")
             sys.stderr.write("vault-lens: skipped {}: {}\n".format(path, reason))
 
@@ -69,13 +69,27 @@ class SkipWarnings:
             sys.stderr.write("vault-lens: skipped {} more\n".format(self.count - 20))
 
 
+def error_reason(error):
+    """Short reason without the internal extended-length path; output paths stay vault-relative."""
+    reason = getattr(error, "strerror", None) or str(error)
+    return reason.replace("\r", " ").replace("\n", " ")
+
+
+# Only these reparse points are links. Others (OneDrive online-only files, dedup) are files.
+LINK_REPARSE_TAGS = {0xA0000003, 0xA000000C}  # IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK
+
+
+def is_reparse_link(stat_result):
+    if not getattr(stat_result, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        return False
+    return getattr(stat_result, "st_reparse_tag", 0) in LINK_REPARSE_TAGS
+
+
 def is_link(path):
     path = fs_path(path)
     if os.path.islink(path) or getattr(os.path, "isjunction", lambda _: False)(path):
         return True
-    return (os.name == "nt" and not hasattr(os.path, "isjunction") and
-            bool(getattr(os.lstat(path), "st_file_attributes", 0) &
-                 stat.FILE_ATTRIBUTE_REPARSE_POINT))
+    return os.name == "nt" and not hasattr(os.path, "isjunction") and is_reparse_link(os.lstat(path))
 
 
 def entry_is_link(entry):
@@ -83,8 +97,18 @@ def entry_is_link(entry):
     if entry.is_symlink() or getattr(entry, "is_junction", lambda: False)():
         return True
     return (os.name == "nt" and not hasattr(entry, "is_junction") and
-            bool(getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0) &
-                 stat.FILE_ATTRIBUTE_REPARSE_POINT))
+            is_reparse_link(entry.stat(follow_symlinks=False)))
+
+
+def read_target(root, path):
+    """The note named on the command line: unreadable is an error, not a silent skip."""
+    try:
+        full = fs_path(root / path)
+        if is_link(full):
+            raise VaultError("cannot read {}: it is a link".format(path), 2)
+        return read_text(full)
+    except OSError as error:
+        raise VaultError("cannot read {}: {}".format(path, error_reason(error)), 2)
 
 
 def safe_note(root, path, skips, stat_only=False):
@@ -683,11 +707,7 @@ def execute_vault(root, args, skips):
 
     path = resolve_note(args.note, notes) if hasattr(args, "note") else None
     if command in ("read", "section", "outline"):
-        content = safe_note(root, path, skips)
-        if content is None:
-            if command == "outline":
-                return emit([], [], args)
-            return
+        content = read_target(root, path)
         if command == "outline":
             data = [{key: h[key] for key in ("level", "text", "line", "chars")}
                     for h in headings(content)]
@@ -710,8 +730,8 @@ def execute_vault(root, args, skips):
     if command == "links":
         data = []
         seen = set()
-        content = safe_note(root, path, skips)
-        for target, markdown in parse_links(content or ""):
+        content = read_target(root, path)
+        for target, markdown in parse_links(content):
             if target not in seen:
                 seen.add(target)
                 data.append(dict(target=target, path=resolve_link(target, path, index, markdown)))

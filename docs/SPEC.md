@@ -50,7 +50,7 @@ A file is **in scope** unless excluded by any of:
 
 ### Walk and read errors
 
-The tool never stops because of one bad file or folder. A folder the walk cannot list, a file that cannot be read (locked, permission denied, deleted mid-scan) or a path too long to open is skipped, and stderr gets one line per skip: `vault-lens: skipped <vault-relative path>: <reason>` (at most 20 such lines, then `vault-lens: skipped <k> more`). The exit code is unchanged by skips. On Windows, use the `\\?\` extended-length prefix for filesystem calls so paths over 260 characters still work.
+The tool never stops because of one bad file or folder. A folder the walk cannot list, a file that cannot be read (locked, permission denied, deleted mid-scan) or a path too long to open is skipped, and stderr gets one line per skip: `vault-lens: skipped <vault-relative path>: <reason>` (at most 20 such lines, then `vault-lens: skipped <k> more`). The exit code is unchanged by skips. Skip reasons are the short OS reason (`strerror`), never an absolute or `\\?\` path. Exception: the NOTE named on the command line of `read`, `section`, `outline` or `links` is not skipped: if it cannot be read, exit 2 with `vault-lens: cannot read <path>: <reason>`. Only symlinks and junctions (reparse tags MOUNT_POINT and SYMLINK) count as links; other reparse points, such as OneDrive online-only files, are ordinary files. On Windows, use the `\\?\` extended-length prefix for filesystem calls so paths over 260 characters still work.
 
 **Notes** are in-scope files whose extension is `.md` (case-insensitive). **Attachments** are all other in-scope files. Only notes are searched, read, tagged, linked from, or reported as orphans. Attachments only matter as link targets.
 
