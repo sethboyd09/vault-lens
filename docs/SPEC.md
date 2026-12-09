@@ -44,32 +44,40 @@ A file is **in scope** unless excluded by any of:
    - `dir/` excludes a folder at any depth whose vault-relative path matches the glob (`fnmatch`, case-insensitive), or whose name matches when the pattern has no `/` before the final one.
    - Any other line is a glob matched (case-insensitive) against the vault-relative path and against the file name.
    - A line starting with `!` re-includes paths that match the rest of the line (later rules win, like `.gitignore`).
+   - A leading `/` anchors the rule at the vault root (`/tmp/` excludes only the top-level `tmp` folder); the `/` is not part of the glob.
    Excluded folders must be pruned during the walk (do not descend into them).
+4. Symbolic links and Windows junctions (directory or file) are never followed and never listed. This prevents walk loops and reading outside the vault.
+
+### Walk and read errors
+
+The tool never stops because of one bad file or folder. A folder the walk cannot list, a file that cannot be read (locked, permission denied, deleted mid-scan) or a path too long to open is skipped, and stderr gets one line per skip: `vault-lens: skipped <vault-relative path>: <reason>` (at most 20 such lines, then `vault-lens: skipped <k> more`). The exit code is unchanged by skips. On Windows, use the `\\?\` extended-length prefix for filesystem calls so paths over 260 characters still work.
 
 **Notes** are in-scope files whose extension is `.md` (case-insensitive). **Attachments** are all other in-scope files. Only notes are searched, read, tagged, linked from, or reported as orphans. Attachments only matter as link targets.
 
 ## Reading notes
 
 - Decode UTF-8 with `errors="replace"`; strip a leading BOM; treat `\r\n` and `\r` as `\n`.
+- Only `\n` ends a line. Form feed, vertical tab, U+0085, U+2028, U+2029 and similar are ordinary characters (do not use `str.splitlines()`); line numbers count `\n` only.
 - Frontmatter: a block at the very start delimited by `---` lines. It is not part of the body for search scoring of headings, but it is part of `read` output.
-- Fenced code blocks (``` or ~~~, any length ≥ 3, closed by the same fence character with at least the same length) and inline code spans (`` `x` ``) are ignored when finding links, tags and headings. Search still searches them.
+- Fenced code blocks (``` or ~~~, any length ≥ 3, closed by the same fence character with at least the same length) and inline code spans (`` `x` ``) are ignored when finding links, tags and headings. Search still searches them. An inline code span is a backtick run closed by a run of the same length within the same paragraph (a blank line ends a paragraph, as in CommonMark); an unmatched backtick run is ordinary text. Pairing must be linear time.
 
 ## Note names (the NOTE argument)
 
 Resolution order, first hit wins:
 1. Exact vault-relative path (with or without `.md`, `/` or `\` separators, case-insensitive on Windows and macOS, case-sensitive elsewhere — simplest correct rule: try case-sensitive first, then case-insensitive).
-2. File name without `.md` equals NOTE (case-insensitive). If several notes match, exit 1 with stderr:
+2. File name without `.md` equals NOTE with any trailing `.md` removed (case-insensitive; so `Alpha.md` finds `sub/Alpha.md`). If several notes match, exit 1 with stderr:
    `vault-lens: "<NOTE>" matches <n> notes:` followed by one path per line.
 3. Nothing: exit 1 with `vault-lens: note not found: <NOTE>`.
 
 ## Links
 
 Found in note bodies outside code:
-- Wikilinks `[[target]]`, `[[target|alias]]`, `[[target#heading]]`, `[[target#^block]]`, `[[#heading]]` (self link: ignored), embeds `![[...]]` the same.
-- Markdown links `[text](target)` and `![alt](target)` where target is not a URL (has no `scheme:`) and not starting with `#`. URL-decode (`%20`). Strip a `#fragment`. A target in `<...>` has the brackets removed.
+- Wikilinks `[[target]]`, `[[target|alias]]`, `[[target#heading]]`, `[[target#^block]]`, `[[#heading]]` (self link: ignored), embeds `![[...]]` the same. Inside tables Obsidian writes the alias pipe as `\|`: `[[target\|alias]]` is the same as `[[target|alias]]`.
+- Markdown links `[text](target)` and `![alt](target)` where target is not a URL (has no `scheme:`) and not starting with `#`. Remove an optional title first (`"t"`, `'t'` or `(t)` after whitespace at the end). URL-decode (`%20`). Strip a `#fragment`. A target in `<...>` has the brackets removed. Parsing must be linear time (multi-MB `data:` image targets exist in real vaults).
+- Links inside frontmatter are ignored.
 
 Resolution of a link target T from note S (target text before `#`, trimmed):
-1. If T has an extension other than `.md`, it names an attachment or note with that full file name; otherwise compare against notes with `.md` appended.
+1. If T has an extension other than `.md`, first look for a file with that full name; if there is none, look for a note named T + `.md` (so `[[Note.v2]]` finds `Note.v2.md`). Otherwise compare against notes with `.md` appended.
 2. Markdown links: first try relative to S's folder (normalised, `..` allowed but not above the vault root), then vault-root relative.
 3. Wikilinks and fallback: candidates are in-scope files whose vault-relative path ends with `/T(.md)` or equals `T(.md)` (case-insensitive). If one, it is the target. If several: prefer the one in S's own folder, then the shortest path, then alphabetical.
 4. Links to excluded files count as unresolved.
@@ -77,7 +85,8 @@ Resolution of a link target T from note S (target text before `#`, trimmed):
 ## Tags
 
 - Inline `#tag` in body outside code: `#` preceded by start of line or whitespace, followed by `[\w/-]+` containing at least one non-digit character. Headings (`# Title`) are not tags (a `#` followed by a space is never a tag).
-- Frontmatter `tags:` (or `tag:`) as a YAML list (`- a` lines or `[a, b]`) or a comma/space separated string; a leading `#` is dropped.
+- Frontmatter `tags:` (or `tag:`) as a YAML list (`- a` lines or `[a, b]`) or a comma/space separated string; a leading `#` is dropped; a YAML comment (whitespace then `#` to end of line) is removed first.
+- Inline tags: a trailing `/` is not part of the tag, and a tag must contain at least one letter or digit that is not `-`, `_` or `/` (so `#--` is not a tag).
 - Tags compare case-insensitively and are reported in lowercase.
 - Nested tags count separately (`#lore/deep` counts as `#lore/deep`, not as `#lore`).
 
@@ -100,6 +109,10 @@ JSON output is never cut by `--max-chars`, but list commands in JSON honour `--l
 
 Exit codes: 0 success (including "no matches"), 1 note/heading not found or ambiguous, 2 usage or vault error. Errors go to stderr prefixed `vault-lens: `.
 
+Empty results: list commands with nothing to list print exactly `(none)` (search keeps `No matches.`); JSON prints `[]`.
+
+If stdout is closed early (for example piped into `head`), exit 0 quietly.
+
 ### `search QUERY [--path FOLDER] [--limit N] [--context] [--case] [--total]`
 
 - QUERY is split into terms by whitespace; `"quoted phrases"` are one term. A note matches when every term occurs in its file name (without `.md`) or its full text (frontmatter included). Case-insensitive unless `--case`.
@@ -114,7 +127,7 @@ Exit codes: 0 success (including "no matches"), 1 note/heading not found or ambi
 
 ### `read NOTE [--offset N]`
 
-Prints the note content (after decoding/normalising) from character offset N (default 0), cut by the budget rule. JSON: `{"path", "chars", "offset", "content", "truncated": bool, "next_offset": int|null}` — JSON content is cut at `--max-chars` too for `read` and `section` (they are the commands whose purpose is the budget), and `next_offset` says where to continue.
+Prints the note content (after decoding/normalising) from character offset N (default 0), cut by the budget rule. JSON: `{"path", "chars", "offset", "content", "truncated": bool, "next_offset": int|null}` — JSON content is cut at `--max-chars` too for `read` and `section` (they are the commands whose purpose is the budget), and `next_offset` says where to continue. An offset greater than the content length exits 2 with `vault-lens: offset <N> is past the end (<n> chars)`; an offset equal to the length prints nothing (empty output) with exit 0. The same applies to `section --offset`.
 
 ### `outline NOTE`
 

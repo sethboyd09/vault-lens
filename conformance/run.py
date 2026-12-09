@@ -279,6 +279,76 @@ def main():
         after = snapshot(vault)
         check("read-only", before == after, "vault files changed or were added")
 
+        # --- second vault: review findings (Claude, 2026-12-09)
+        v2 = os.path.join(tmp, "v2")
+        files2 = {
+            ".obsidian/app.json": "{}",
+            ".vault-lens": "/top/\n",
+            "bt.md": "Press the ` key.\n\n# Setup\n\nSee #todo and [[Other]]\n\n## Usage\n\nThe end `\n",
+            "Other.md": "x\n",
+            "sub/Solo.md": "# Solo\nhello\n",
+            "table.md": "| a | b |\n|---|---|\n| x | [[Solo\\|alias]] |\n[t](sub/Solo.md \"Title\") [[Note.v2]]\n",
+            "Note.v2.md": "dotted\n",
+            "ff.md": "page1\x0cpage2\nline2 x more\n# Head\ntarget here\n",
+            "fm.md": "---\ntags:\n  - one  # comment\nrelated: \"[[Ghost]]\"\n---\nbody #-- #ok/ #real\n",
+            "top/x.md": "hidden\n",
+            "deep/top/y.md": "visible\n",
+        }
+        for rel, text in files2.items():
+            p = os.path.join(v2, *rel.split("/"))
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+        outside = os.path.join(tmp, "outside")
+        os.makedirs(outside)
+        with open(os.path.join(outside, "secret.md"), "w", encoding="utf-8") as f:
+            f.write("outside secret\n")
+        linked = False
+        for name, target in (("loop", v2), ("ext", outside)):
+            link = os.path.join(v2, "sub", name)
+            try:
+                if os.name == "nt":
+                    r = subprocess.run(["cmd", "/c", "mklink", "/J", link, target], capture_output=True)
+                    linked = linked or r.returncode == 0
+                else:
+                    os.symlink(target, link, target_is_directory=True)
+                    linked = True
+            except OSError:
+                pass
+
+        def case2(name, args, code=0, out=None, contains=(), absent=(), err=()):
+            rc, so, se = run(v2, args)
+            check(name + " exit", rc == code, f"exit {rc}, stderr {se[:300]!r}")
+            if out is not None:
+                check(name + " exact", so.rstrip("\n") == out.rstrip("\n"), f"got {so!r}")
+            for c in contains:
+                check(name + f" has {c!r}", c in so, f"got {so[:600]!r}")
+            for a in absent:
+                check(name + f" lacks {a!r}", a not in so, f"got {so[:600]!r}")
+            for e in err:
+                check(name + f" stderr {e!r}", e in se, f"stderr {se[:400]!r}")
+            return so
+
+        case2("stray backtick outline", ["outline", "bt"], contains=["# Setup\t3\t", "## Usage\t7\t"])
+        case2("stray backtick links", ["links", "bt"], out="Other\tOther.md")
+        case2("stray backtick tags", ["tags"], contains=["#todo\t1"])
+        case2("name with .md nested", ["read", "Solo.md"], out="# Solo\nhello\n")
+        case2("escaped pipe, title, dotted", ["links", "table"],
+              out="Solo\tsub/Solo.md\nsub/Solo.md\tsub/Solo.md\nNote.v2\tNote.v2.md")
+        case2("formfeed line numbers", ["search", "target", "--context"], contains=["  4: target here"])
+        case2("formfeed outline", ["outline", "ff"], contains=["# Head\t3\t"])
+        case2("yaml comment and odd tags", ["tags"], contains=["#one\t1", "#ok\t1", "#real\t1"], absent=["#comment", "#--", "#ok/\t"])
+        case2("frontmatter links ignored", ["unresolved"], absent=["Ghost"])
+        case2("offset at end", ["read", "Other", "--offset", "2"], out="")
+        case2("offset past end", ["read", "Other", "--offset", "3"], code=2, err=["offset 3 is past the end (2 chars)"])
+        case2("empty list", ["files", "--path", "nowhere"], out="(none)")
+        case2("anchored scope", ["files"], contains=["deep/top/y.md"], absent=["\ntop/x.md", "outside"])
+        if linked:
+            so = case2("links not followed", ["files"], absent=["loop/", "ext/", "secret"])
+            case2("no outside read", ["read", "secret"], code=1)
+        else:
+            print("NOTE: could not create a junction/symlink; link-following cases skipped")
+
     for f in failures:
         print("FAIL", f)
     print(f"{count - len(failures)}/{count} checks passed")
