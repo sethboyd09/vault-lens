@@ -69,11 +69,20 @@ Symlinks and Windows junctions are never followed or listed. Unreadable files, s
 
 ## Use it from Claude Code and Codex
 
-Read [SKILL.md](SKILL.md), or copy it into a `vault-lens` skill folder for your agent. It gives the command reference and an order that keeps reads small.
+Read [SKILL.md](SKILL.md), or copy it into a `vault-lens` skill folder for your agent (`~/.claude/skills/vault-lens/` for Claude Code, `~/.codex/skills/vault-lens/` for Codex). It gives the command reference and an order that keeps reads small.
+
+If the agent's sandbox cannot start your usual Python (the Codex sandbox on Windows blocks programs under `AppData\Local\Programs`), run the script with any Python the sandbox allows, such as the runtime the agent ships with. vault-lens needs only the standard library.
 
 ## Tested with
 
-TODO: Claude to fill in the tested vaults, platforms, and timings.
+| What | Result |
+|---|---|
+| Python | 3.12 and 3.13 on Windows 11 (local); CI runs 3.9, 3.12, 3.13, 3.14 on Windows, macOS and Linux |
+| Obsidian vault format | Obsidian 1.15.1; vault-lens only reads Markdown files and `.obsidian/app.json` |
+| Real vault: 24,000 files, 549 notes in scope, a 17 MB note with inline images | `stats` 0.5 s, `search --context` 0.8 s, `orphans` / `unresolved` / `tags` about 2 s. Obsidian's own CLI waited 70 s for its index on the first search |
+| Codex sandbox (Windows, `workspace-write`) | Runs with the Codex-bundled Python 3.12; Obsidian's CLI is refused there |
+| OneDrive vault | Read correctly; online-only placeholders count as files, not links |
+| Conformance | 267 checks (`python -I conformance/run.py`), 44 unit tests |
 
 ## License
 
