@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vault-lens"
+version = "0.1.0"
+description = "Read-only, budgeted queries for Obsidian vaults"
+readme = "README.md"
+requires-python = ">=3.9"
+license = {text = "MIT"}
+
+[project.scripts]
+vault-lens = "vault_lens:main"
+
+[tool.setuptools]
+py-modules = ["vault_lens"]
