@@ -64,10 +64,6 @@ class SkipWarnings:
             path = str(path).replace("\r", " ").replace("\n", " ")
             sys.stderr.write("vault-lens: skipped {}: {}\n".format(path, reason))
 
-    def walk_error(self, error):
-        path = os.path.relpath(error.filename or fs_path(self.root), fs_path(self.root))
-        self.warn(path.replace(os.sep, "/"), error)
-
     def finish(self):
         if self.count > 20:
             sys.stderr.write("vault-lens: skipped {} more\n".format(self.count - 20))
@@ -79,6 +75,15 @@ def is_link(path):
         return True
     return (os.name == "nt" and not hasattr(os.path, "isjunction") and
             bool(getattr(os.lstat(path), "st_file_attributes", 0) &
+                 stat.FILE_ATTRIBUTE_REPARSE_POINT))
+
+
+def entry_is_link(entry):
+    """Symlink or Windows junction, from cached DirEntry data."""
+    if entry.is_symlink() or getattr(entry, "is_junction", lambda: False)():
+        return True
+    return (os.name == "nt" and not hasattr(entry, "is_junction") and
+            bool(getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0) &
                  stat.FILE_ATTRIBUTE_REPARSE_POINT))
 
 
@@ -194,29 +199,31 @@ def scan_vault(root, skips=None):
     ignores, rules, filter_count, has_scope = load_scope(root, skips)
     files = []
     excluded_count = 0
-    walk_root = fs_path(root)
-    for folder, dirs, names in os.walk(walk_root, followlinks=False, onerror=skips.walk_error):
-        relative = os.path.relpath(folder, walk_root).replace(os.sep, "/")
-        prefix = "" if relative == "." else relative + "/"
-        kept = []
-        directory_names = set(dirs)
-        for name in dirs + names:
-            directory = name in directory_names
-            if excluded(prefix + name, directory, ignores, rules):
-                excluded_count += 1
-                continue
+    # scandir walk: DirEntry carries link/junction/dir info from the directory listing,
+    # so no per-file stat (os.walk + islink/lstat cost 3 s on a 24k-file vault).
+    pending = [(fs_path(root), "")]
+    while pending:
+        folder, prefix = pending.pop()
+        try:
+            with os.scandir(folder) as listing:
+                entries = list(listing)
+        except OSError as error:
+            skips.warn(prefix.rstrip("/") or ".", error)
+            continue
+        for entry in entries:
+            path = prefix + entry.name
             try:
-                linked = is_link(os.path.join(folder, name))
+                directory = entry.is_dir(follow_symlinks=False)
+                linked = entry_is_link(entry)
             except OSError as error:
-                skips.warn(prefix + name, error)
+                skips.warn(path, error)
                 continue
-            if linked:
+            if excluded(path, directory, ignores, rules) or linked:
                 excluded_count += 1
             elif directory:
-                kept.append(name)
+                pending.append((entry.path, path + "/"))  # Excluded folders never get here.
             else:
-                files.append(prefix + name)
-        dirs[:] = kept  # Prune before os.walk descends into excluded folders.
+                files.append(path)
     files.sort()
     notes = [path for path in files if path.lower().endswith(".md")]
     stats = dict(vault=str(root), notes=len(notes), attachments=len(files) - len(notes),

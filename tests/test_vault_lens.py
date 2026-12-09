@@ -55,15 +55,15 @@ class ScopeTests(VaultCase):
                      ".hidden/no.md", "deep/.secret.md", "debug.log", "keep.log", "Archive/yes.md"):
             self.write(path)
         walked = []
-        real_walk = os.walk
+        real_scandir = os.scandir
 
-        def tracking_walk(*args, **kwargs):
-            for item in real_walk(*args, **kwargs):
-                walked.append(os.path.relpath(item[0], vl.fs_path(self.root)).replace(os.sep, "/"))
-                yield item
+        def tracking_scandir(path):
+            walked.append(os.path.relpath(path, vl.fs_path(self.root)).replace(os.sep, "/"))
+            return real_scandir(path)
 
-        with patch.object(vl.os, "walk", tracking_walk):
+        with patch.object(vl.os, "scandir", tracking_scandir):
             files, notes, stats = vl.scan_vault(self.root)
+        self.assertIn(".", walked)  # The tracker really saw the walk.
         self.assertEqual(files, ["A.MD", "Archive/yes.md", "keep.log"])
         self.assertEqual(notes, ["A.MD", "Archive/yes.md"])
         self.assertEqual(stats["excluded_items"], 7)
@@ -99,11 +99,32 @@ class ScopeTests(VaultCase):
     def test_links_and_junctions_are_pruned_and_not_listed(self):
         for path in ("loop/no.md", "junction/no.md", "keep/yes.md", "file.md", "alias.md"):
             self.write(path)
-        real_islink = os.path.islink
-        with patch.object(vl.os.path, "islink", side_effect=lambda p:
-                          Path(p).name in {"loop", "alias.md"} or real_islink(p)), \
-             patch.object(vl.os.path, "isjunction", create=True,
-                          side_effect=lambda p: Path(p).name == "junction"):
+        real_scandir = os.scandir
+
+        class Entry:
+            def __init__(self, entry):
+                self._entry, self.name, self.path = entry, entry.name, entry.path
+
+            def is_dir(self, follow_symlinks=True):
+                return self._entry.is_dir(follow_symlinks=follow_symlinks)
+
+            def is_symlink(self):
+                return self.name in {"loop", "alias.md"}
+
+            def is_junction(self):
+                return self.name == "junction"
+
+        class Listing:
+            def __init__(self, path):
+                self.items = [Entry(e) for e in real_scandir(path)]
+
+            def __enter__(self):
+                return iter(self.items)
+
+            def __exit__(self, *exc):
+                return False
+
+        with patch.object(vl.os, "scandir", Listing):
             files, notes, _ = vl.scan_vault(self.root)
         self.assertEqual(files, ["file.md", "keep/yes.md"])
         self.assertEqual(notes, files)
@@ -116,6 +137,15 @@ class ScopeTests(VaultCase):
             self.assertTrue(vl.is_link("C:\\vault\\junction"))
             vl.os.lstat.return_value.st_file_attributes = 0
             self.assertFalse(vl.is_link("C:\\vault\\ordinary.md"))
+
+    def test_legacy_windows_entry_reparse_detection(self):
+        # Python < 3.12 DirEntry has no is_junction(); the cached reparse attribute decides.
+        entry = SimpleNamespace(is_symlink=lambda: False,
+                                stat=lambda follow_symlinks: SimpleNamespace(st_file_attributes=0x400))
+        with patch.object(vl.os, "name", "nt"):
+            self.assertTrue(vl.entry_is_link(entry))
+            entry.stat = lambda follow_symlinks: SimpleNamespace(st_file_attributes=0)
+            self.assertFalse(vl.entry_is_link(entry))
 
     def test_windows_extended_paths(self):
         with patch.object(vl.os, "name", "nt"), patch.object(vl.os, "path", ntpath):
@@ -132,12 +162,16 @@ class ScopeTests(VaultCase):
                          ["deep/root.md", "deep/top/yes.md", "keep.md"])
 
     def test_walk_error_is_warned_and_skipped(self):
-        def walk(root, *, followlinks, onerror):
-            self.assertFalse(followlinks)
-            yield root, [], ["good.md"]
-            onerror(PermissionError(13, "permission denied", os.path.join(root, "blocked")))
+        self.write("good.md")
+        self.write("blocked/hidden.md")
+        real_scandir = os.scandir
 
-        with patch.object(vl.os, "walk", walk):
+        def scandir(path):
+            if os.path.basename(path) == "blocked":
+                raise PermissionError(13, "permission denied", path)
+            return real_scandir(path)
+
+        with patch.object(vl.os, "scandir", scandir):
             code, output, errors = self.invoke("files")
         self.assertEqual((code, output), (0, "good.md\n"))
         self.assertIn("vault-lens: skipped blocked: ", errors)
