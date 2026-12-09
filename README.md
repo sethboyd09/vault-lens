@@ -1,5 +1,7 @@
 # vault-lens
 
+> **Status: in testing.** It works and passes its test suites, but it is new: expect rough edges, and please open an issue if something looks wrong. Real-world token savings are being measured now.
+
 vault-lens is a read-only command-line tool for cheap queries over an Obsidian vault. It reads files directly, works while Obsidian is closed, and caps text output. It uses Python 3.9+ and the standard library. Claude (Anthropic) wrote the spec; Codex (OpenAI) implemented it.
 
 ## Why
