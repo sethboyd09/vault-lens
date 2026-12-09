@@ -117,6 +117,13 @@ class ParsingTests(unittest.TestCase):
             ("../Note.md", True), ("file(1).png", True),
         ])
 
+    def test_huge_inline_images_parse_fast(self):
+        # Regression (Claude): a 17 MB note of base64 data: images took 6.6 s to parse.
+        image = "![](data:image/png;base64," + "QUJD" * 600000 + ")"
+        text = (image + "[[Real]]\n") * 4 + "[open](" + "x" * 2000000 + "\n"
+        start = __import__("time").perf_counter()
+        self.assertEqual(list(vl.parse_links(text)), [("Real", False)] * 4)
+        self.assertLess(__import__("time").perf_counter() - start, 2.0)
 
     def test_headings_sizes_and_nested_selection(self):
         text = "---\n# Not a heading\n---\n# Parent\nIntro\n### Child\nText\n## End\nDone\n"

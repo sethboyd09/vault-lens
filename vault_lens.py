@@ -19,7 +19,9 @@ EXCLUDED_DIRS = {
 }
 LINK_PATTERN = re.compile(
     r"!?\[\[(?P<wiki>[^\]\n]+)\]\]|"
-    r"!?\[[^\]\n]*\]\(\s*(?P<markdown><[^>\n]*>|(?:\\.|[^()\n]|\([^()\n]*\))*)\s*\)"
+    # Unrolled loop: plain runs, then "(...)" groups. Linear time even on multi-MB
+    # base64 image targets (a per-character alternation took 6.6 s on a 17 MB note).
+    r"!?\[[^\]\n]*\]\((?P<markdown>\s*<[^>\n]*>\s*|[^()\n]*(?:\([^()\n]*\)[^()\n]*)*)\)"
 )
 
 
