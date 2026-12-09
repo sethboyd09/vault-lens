@@ -2,20 +2,12 @@
 
 Author: Codex (OpenAI), 2026-12-09.
 
-## Conformance conflict: exact note paths
+## Previous conformance conflict: exact note paths (resolved upstream)
 
-The spec's “Note names” rule 1 resolves an exact vault-relative path, with or
-without `.md`, before rule 2 checks for ambiguous filenames. The conformance
-fixture contains both `Alpha.md` and `Projects/Alpha.md`. Its “read ambiguous”
-case calls `read Alpha` and expects exit 1 and an ambiguity message.
-
-Under rule 1, `Alpha` resolves to root `Alpha.md`, so the implementation returns
-that note with exit 0. Ambiguity still applies when no exact path exists, such
-as two nested notes named `Twin.md` and the argument `Twin`.
-
-The implementation follows the spec. Neither docs/SPEC.md nor conformance/run.py
-has been edited. Passing this conflicting case requires a clarification or a
-correction to the conformance case by its maintainer.
+The current conformance runner correctly tests `read Alpha` as an exact root
+path and tests ambiguity with nested `Twin.md` notes. The earlier conflict
+recorded here is resolved in the upstream runner. Neither docs/SPEC.md nor
+conformance/run.py was changed by this implementation pass.
 
 ## Conformance environment: no-vault discovery
 
@@ -25,9 +17,15 @@ and TMPDIR are set to `.test-tmp` here. Its “no vault” case starts in a temp
 directory below that folder. Walking upward correctly finds the enclosing
 vault's `.obsidian` folder, so this case returns success instead of exit 2.
 
-The case assumes its temporary directory has no vault ancestor. This is an
-environment assumption rather than a product defect. The unit tests check the
-no-vault error with an isolated directory tree supplied through a mocked cwd.
+The case assumes its temporary directory has no vault ancestor. In this local
+environment its expected exit 2 contradicts “Finding the vault” rule 3: walk
+upward to the first folder containing `.obsidian`. The actual result is exit 0,
+with no stderr. Suppressing that discovery would violate the spec. Relocating
+the fixture outside this folder would violate the Owner's workspace restriction.
+The runner and implementation contain no special case for this test. Unit tests
+check the no-vault error using a mocked directory tree without a vault ancestor.
+
+This is the sole remaining failure: `FAIL no vault: 0 ''` (266/267 checks).
 
 ## Local test runtime
 
@@ -38,13 +36,38 @@ dependencies were downloaded. The skill validator requires PyYAML, which is not
 installed in that runtime; its frontmatter and line count are checked using the
 standard library instead.
 
-## Verification results
+## Review fixes
 
-- `python -I -m unittest discover -s tests`: 25 tests, OK.
-- `python -I conformance/run.py`: 219/224 checks passed. Four failures are the
-  exact-path conflict above; one is the enclosing-vault environment assumption.
-- Offline checks passed for Python 3.9 syntax, standard-library-only imports,
-  packaging metadata, and skill frontmatter and length (under 120 lines).
+Codex (OpenAI) implemented the revised spec's junction and symlink exclusion,
+extended Windows paths, shared safe note read/stat handling, capped skip warnings,
+linear paragraph-local backtick pairing, LF-only lines, `.md` NOTE lookup,
+escaped wiki alias pipes, Markdown titles, dotted-note fallback, frontmatter link
+masking, YAML comments, inline tag cleanup, offset validation, empty lists,
+quiet closed stdout, and root-anchored scope rules.
+
+The existing unrolled LINK_PATTERN is unchanged. A reverse pass indexes matching
+backtick runs by length and resets at blank lines, avoiding repeated searches.
+On this Windows runtime, closed stdout can raise EINVAL rather than
+BrokenPipeError; stdout writes and flushes normalize that case before redirecting
+the output descriptor to devnull to prevent shutdown errors.
+
+README.md documents anchors, empty output, offsets, and skip warnings. Its
+“Tested with” TODO is unchanged. SKILL.md starts its read example at offset 0
+and instructs callers to use reported continuation offsets. An old unit fixture
+now quotes `#Two`: after whitespace an unquoted `#` starts a YAML comment under
+the revised spec. The old past-end offset expectation now checks exit 2.
+
+## Verification results (current pass)
+
+- `python -I -m unittest discover -s tests`: 43 tests, OK.
+- `python -I conformance/run.py`: 266/267 checks passed. The only failure is the
+  enclosing-vault environment assumption above. Every added review check passes,
+  including actual Windows junction fixtures.
+- Added unit coverage includes mocked symlink/junction pruning, legacy Windows
+  reparse attributes, extended local/UNC paths, read PermissionError in every
+  reader, walk onerror, capped stat warnings, LF line numbers, backtick pairing,
+  escaped pipes, all three title forms, dotted-note fallback, YAML comments and
+  tags, anchors, empty lists, offsets, and closed stdout at write and flush time.
 - The conformance runner's content/mtime snapshot confirmed read-only behavior.
 - CI covers the requested three operating systems and Python 3.12–3.14. These
   remote jobs were not run locally. The measured-vault performance target has

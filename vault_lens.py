@@ -1,6 +1,7 @@
 """Read-only, budgeted queries over an Obsidian vault. Standard library only."""
 
 import argparse
+import errno
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 import fnmatch
@@ -9,6 +10,7 @@ import os
 from pathlib import Path
 import posixpath
 import re
+import stat
 import sys
 from urllib.parse import unquote
 
@@ -37,27 +39,93 @@ class ArgumentParser(argparse.ArgumentParser):
 
 
 def read_text(path):
-    with open(path, encoding="utf-8-sig", errors="replace", newline=None) as stream:
+    with open(fs_path(path), encoding="utf-8-sig", errors="replace", newline=None) as stream:
         return stream.read()
+
+
+def fs_path(path):
+    """Use Windows extended paths internally; keep public paths unprefixed."""
+    path = os.fspath(path)
+    if os.name == "nt" and os.path.isabs(path) and not path.startswith("\\\\?\\"):
+        return "\\\\?\\UNC\\" + path[2:] if path.startswith("\\\\") else "\\\\?\\" + path
+    return path
+
+
+class SkipWarnings:
+    def __init__(self, root):
+        self.root = root
+        self.count = 0
+
+    def warn(self, path, error):
+        self.count += 1
+        if self.count <= 20:
+            # Error strings and filenames can themselves contain line separators.
+            reason = str(error).replace("\r", " ").replace("\n", " ")
+            path = str(path).replace("\r", " ").replace("\n", " ")
+            sys.stderr.write("vault-lens: skipped {}: {}\n".format(path, reason))
+
+    def walk_error(self, error):
+        path = os.path.relpath(error.filename or fs_path(self.root), fs_path(self.root))
+        self.warn(path.replace(os.sep, "/"), error)
+
+    def finish(self):
+        if self.count > 20:
+            sys.stderr.write("vault-lens: skipped {} more\n".format(self.count - 20))
+
+
+def is_link(path):
+    path = fs_path(path)
+    if os.path.islink(path) or getattr(os.path, "isjunction", lambda _: False)(path):
+        return True
+    return (os.name == "nt" and not hasattr(os.path, "isjunction") and
+            bool(getattr(os.lstat(path), "st_file_attributes", 0) &
+                 stat.FILE_ATTRIBUTE_REPARSE_POINT))
+
+
+def safe_note(root, path, skips, stat_only=False):
+    """The single boundary for note reads and stats; None means skipped."""
+    try:
+        full = fs_path(root / path)
+        if is_link(full):
+            return None
+        return os.stat(full) if stat_only else read_text(full)
+    except OSError as error:
+        skips.warn(path, error)
+        return None
 
 
 def find_vault(explicit=None):
     selected = explicit if explicit is not None else os.environ.get("VAULT_LENS_VAULT")
     if selected is not None:
         root = Path(selected).expanduser().resolve()
-        if not root.is_dir():
+        if not Path(fs_path(root)).is_dir():
             raise VaultError("vault is not a directory: " + str(selected), 2)
         return root
     root = Path.cwd().resolve()
     for candidate in (root, *root.parents):
-        if (candidate / ".obsidian").is_dir():
+        if Path(fs_path(candidate / ".obsidian")).is_dir():
             return candidate
     raise VaultError("no vault found (use --vault or VAULT_LENS_VAULT)", 2)
 
 
-def load_scope(root):
+def optional_text(root, path, skips):
     try:
-        config = json.loads(read_text(root / ".obsidian" / "app.json"))
+        full = fs_path(root / path)
+        if is_link(full):
+            return None
+        return read_text(full)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        skips.warn(path, error)
+        return None
+
+
+def load_scope(root, skips):
+    try:
+        config_text = (None if is_link(root / ".obsidian") else
+                       optional_text(root, ".obsidian/app.json", skips))
+        config = json.loads(config_text or "{}")
         filters = config.get("userIgnoreFilters", []) if isinstance(config, dict) else []
         if not isinstance(filters, list):
             filters = []
@@ -73,10 +141,10 @@ def load_scope(root):
                 pass
         else:
             ignores.append(("folder" if entry.endswith("/") else "prefix", entry.rstrip("/")))
-    scope_path = root / ".vault-lens"
+    scope_text = optional_text(root, ".vault-lens", skips)
     rules = []
-    if scope_path.is_file():
-        for line in read_text(scope_path).splitlines():
+    if scope_text is not None:
+        for line in scope_text.split("\n"):
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
@@ -84,7 +152,7 @@ def load_scope(root):
             pattern = line[1:] if include else line
             if pattern:
                 rules.append((include, pattern.lower()))
-    return ignores, rules, len(filters), scope_path.is_file()
+    return ignores, rules, len(filters), scope_text is not None
 
 
 def excluded(path, is_dir, ignores, rules):
@@ -101,37 +169,54 @@ def excluded(path, is_dir, ignores, rules):
     result = False
     folded = path.lower()
     for include, pattern in rules:
+        anchored = pattern.startswith("/")
+        if anchored:
+            pattern = pattern[1:]
         if pattern.endswith("/"):
             pattern = pattern[:-1]
             matches = is_dir and (fnmatch.fnmatchcase(folded, pattern) or
-                                      ("/" not in pattern and fnmatch.fnmatchcase(name.lower(), pattern)))
+                                      (not anchored and "/" not in pattern and fnmatch.fnmatchcase(name.lower(), pattern)))
         else:
             matches = (fnmatch.fnmatchcase(folded, pattern) or
-                       fnmatch.fnmatchcase(name.lower(), pattern))
+                       (not anchored and fnmatch.fnmatchcase(name.lower(), pattern)))
         if matches:
             result = not include
     return result
 
 
-def scan_vault(root):
-    ignores, rules, filter_count, has_scope = load_scope(root)
+def scan_vault(root, skips=None):
+    if skips is None:
+        skips = SkipWarnings(root)
+        try:
+            return scan_vault(root, skips)
+        finally:
+            skips.finish()
+    ignores, rules, filter_count, has_scope = load_scope(root, skips)
     files = []
     excluded_count = 0
-    for folder, dirs, names in os.walk(root):
-        relative = Path(folder).relative_to(root).as_posix()
+    walk_root = fs_path(root)
+    for folder, dirs, names in os.walk(walk_root, followlinks=False, onerror=skips.walk_error):
+        relative = os.path.relpath(folder, walk_root).replace(os.sep, "/")
         prefix = "" if relative == "." else relative + "/"
         kept = []
-        for name in dirs:
-            if excluded(prefix + name, True, ignores, rules):
+        directory_names = set(dirs)
+        for name in dirs + names:
+            directory = name in directory_names
+            if excluded(prefix + name, directory, ignores, rules):
                 excluded_count += 1
-            else:
+                continue
+            try:
+                linked = is_link(os.path.join(folder, name))
+            except OSError as error:
+                skips.warn(prefix + name, error)
+                continue
+            if linked:
+                excluded_count += 1
+            elif directory:
                 kept.append(name)
-        dirs[:] = kept  # Prune before os.walk descends into excluded folders.
-        for name in names:
-            if excluded(prefix + name, False, ignores, rules):
-                excluded_count += 1
             else:
                 files.append(prefix + name)
+        dirs[:] = kept  # Prune before os.walk descends into excluded folders.
     files.sort()
     notes = [path for path in files if path.lower().endswith(".md")]
     stats = dict(vault=str(root), notes=len(notes), attachments=len(files) - len(notes),
@@ -149,7 +234,8 @@ def resolve_note(note, notes):
     exact = [path for path in notes if path.lower() == target.lower()]
     if exact:
         return exact[0]
-    matches = [path for path in notes if posixpath.basename(path)[:-3].lower() == note.lower()]
+    name = note[:-3] if note.lower().endswith(".md") else note
+    matches = [path for path in notes if posixpath.basename(path)[:-3].lower() == name.lower()]
     if len(matches) > 1:
         raise VaultError('"{}" matches {} notes:\n{}'.format(note, len(matches), "\n".join(matches)))
     if matches:
@@ -157,8 +243,14 @@ def resolve_note(note, notes):
     raise VaultError("note not found: " + note)
 
 
+def lf_lines(text):
+    """Split only on LF, retaining terminators without adding a phantom line."""
+    parts = text.split("\n")
+    return [part + "\n" for part in parts[:-1]] + ([parts[-1]] if parts[-1] else [])
+
+
 def frontmatter_end(text):
-    lines = text.splitlines(keepends=True)
+    lines = lf_lines(text)
     if not lines or lines[0].rstrip("\n") != "---":
         return 0
     offset = len(lines[0])
@@ -178,7 +270,7 @@ def body_without_code(text):
     end = frontmatter_end(text)
     masked = [blank(text[:end])]
     fence = None
-    for line in text[end:].splitlines(keepends=True):
+    for line in lf_lines(text[end:]):
         marker = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line.rstrip("\n"))
         if fence:
             masked.append(blank(line))
@@ -191,15 +283,25 @@ def body_without_code(text):
         else:
             masked.append(line)
     body = "".join(masked)
-    runs = list(re.finditer(r"`+", body))
+    runs = list(re.finditer(r"`+|\n[ \t]*\n", body))
+    # Precompute the next equal-length run in each paragraph in one reverse pass.
+    following = {}
+    closings = {}
+    for index in range(len(runs) - 1, -1, -1):
+        run = runs[index]
+        if run[0].startswith("\n"):
+            following.clear()
+        else:
+            length = len(run[0])
+            if length in following:
+                closings[index] = following[length]
+            following[length] = index
     pieces = []
     cursor = 0
     index = 0
     while index < len(runs):
-        closing = index + 1
-        while closing < len(runs) and runs[closing][0] != runs[index][0]:
-            closing += 1
-        if closing == len(runs):
+        closing = closings.get(index)
+        if closing is None:
             index += 1
             continue
         start, stop = runs[index].start(), runs[closing].end()
@@ -213,7 +315,7 @@ def body_without_code(text):
 def headings(text):
     found = []
     offset = 0
-    for number, line in enumerate(body_without_code(text).splitlines(keepends=True), 1):
+    for number, line in enumerate(lf_lines(body_without_code(text)), 1):
         match = re.match(r"^ {0,3}(#{1,6})(?:[ \t]+(.*)|[ \t]*$)", line.rstrip("\n"))
         if match:
             title = re.sub(r"[ \t]+#+[ \t]*$", "", match[2] or "").strip()
@@ -258,13 +360,19 @@ def parse_links(text):
         markdown = match["markdown"] is not None
         if markdown:
             target = match["markdown"].strip()
+            # Inspect the final delimiter, then scan backward once for its opener.
+            if target and target[-1] in "\"')":
+                opening = "(" if target[-1] == ")" else target[-1]
+                start = target.rfind(opening, 0, len(target) - 1)
+                if start > 0 and target[start - 1].isspace():
+                    target = target[:start].rstrip()
             if target.startswith("<"):
                 target = target[1:-1]
             target = unquote(target).split("#", 1)[0].strip()
             if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", target):
                 continue
         else:
-            target = match["wiki"].split("|", 1)[0].split("#", 1)[0].strip()
+            target = match["wiki"].replace("\\|", "|").split("|", 1)[0].split("#", 1)[0].strip()
         if target:
             yield target, markdown
 
@@ -276,7 +384,7 @@ def link_index(files):
     return index
 
 
-def resolve_link(target, source, index, markdown=False):
+def resolve_link(target, source, index, markdown=False, fallback=True):
     target = target.replace("\\", "/")
     extension = posixpath.splitext(target)[1].lower()
     if not extension:
@@ -293,6 +401,8 @@ def resolve_link(target, source, index, markdown=False):
     candidates = [item for item in candidates if item.lower() == target.lower()
                   or item.lower().endswith("/" + target.lower())]
     if not candidates:
+        if fallback and extension and extension != ".md":
+            return resolve_link(target + ".md", source, index, markdown, False)
         return None
     return min(candidates, key=lambda item: (
         posixpath.dirname(item).lower() != posixpath.dirname(source).lower(), len(item), item))
@@ -303,7 +413,7 @@ def parse_tags(text):
     end = frontmatter_end(text)
     if end:
         collecting = False
-        for line in text[:end].splitlines()[1:-1]:
+        for line in text[:end].rstrip("\n").split("\n")[1:-1]:
             key = re.match(r"^(?:tags|tag):\s*(.*)$", line, re.I)
             if key:
                 collecting = True
@@ -314,16 +424,36 @@ def parse_tags(text):
                 if line.strip():
                     collecting = False
                 continue
-            value = value.strip().strip("[]").strip("\"'")
+            value = strip_yaml_comment(value).strip().strip("[]").strip("\"'")
             for token in re.split(r"[,\s]+", value):
                 token = token.strip("\"'").lstrip("#").lower()
                 if token:
                     tags.add(token)
     for match in re.finditer(r"(?<!\S)#([\w/-]+)", body_without_code(text)):
         boundary = match.start() == 0 or text[match.start() - 1].isspace()
-        if boundary and any(not character.isdigit() for character in match[1]):
-            tags.add(match[1].lower())
+        tag = match[1].rstrip("/")
+        if (boundary and any(not character.isdigit() for character in tag)
+                and any(character not in "-_/" for character in tag)):
+            tags.add(tag.lower())
     return tags
+
+
+def strip_yaml_comment(value):
+    quote = None
+    escaped = False
+    for index, character in enumerate(value):
+        if escaped:
+            escaped = False
+        elif quote == '"' and character == "\\":
+            escaped = True
+        elif quote:
+            if character == quote:
+                quote = None
+        elif character in "\"'":
+            quote = character
+        elif character == "#" and index > 0 and value[index - 1].isspace():
+            return value[:index]
+    return value
 
 
 def query_terms(query, case=False):
@@ -373,13 +503,15 @@ def under_path(path, folder):
     return path == folder or path.startswith(folder + "/") or folder == "."
 
 
-def search(root, notes, args):
+def search(root, notes, args, skips):
     terms = query_terms(args.query, args.case)
     results = []
     for path in notes:
         if not under_path(path, args.path):
             continue
-        text = read_text(root / path)
+        text = safe_note(root, path, skips)
+        if text is None:
+            continue
         name = posixpath.basename(path)[:-3]
         compared = text if args.case else text.lower()
         name = name if args.case else name.lower()
@@ -389,7 +521,7 @@ def search(root, notes, args):
         score += 10 * all(term in name for term in terms)
         snippets = []
         if args.context and not args.total:
-            for number, line in enumerate(text.splitlines(), 1):
+            for number, line in enumerate(text.split("\n"), 1):
                 window = snippet(line, terms, args.case)
                 if window is not None:
                     snippets.append(dict(line=number, text=window))
@@ -430,7 +562,11 @@ def limited_lines(lines, budget):
 
 
 def budget_content(content, offset, budget, json_output=False):
+    if offset > len(content):
+        raise VaultError("offset {} is past the end ({} chars)".format(offset, len(content)), 2)
     remaining = content[offset:]
+    if not remaining:
+        return "", False, None
     if json_output:
         chunk = remaining[:budget]
         truncated = len(chunk) < len(remaining)
@@ -451,11 +587,21 @@ def budget_content(content, offset, budget, json_output=False):
         size -= overflow
 
 
+def stdout_call(method, *args):
+    try:
+        return getattr(sys.stdout, method)(*args)
+    except OSError as error:
+        # Windows CRT reports a closed pipe as EINVAL on some Python builds.
+        if os.name == "nt" and error.errno == errno.EINVAL:
+            raise BrokenPipeError() from error
+        raise
+
+
 def emit(data, lines, args):
     if args.json:
-        sys.stdout.write(json.dumps(data, ensure_ascii=False) + "\n")
+        stdout_call("write", json.dumps(data, ensure_ascii=False) + "\n")
     else:
-        sys.stdout.write(limited_lines(lines, args.max_chars))
+        stdout_call("write", limited_lines(lines or ["(none)"], args.max_chars))
 
 
 def limit_footer(lines, total, limit):
@@ -466,7 +612,15 @@ def limit_footer(lines, total, limit):
 
 def execute(args):
     root = find_vault(args.vault)
-    files, notes, stats = scan_vault(root)
+    skips = SkipWarnings(root)
+    try:
+        return execute_vault(root, args, skips)
+    finally:
+        skips.finish()
+
+
+def execute_vault(root, args, skips):
+    files, notes, stats = scan_vault(root, skips)
     command = args.command
     if command == "stats":
         return emit(stats, ["{}\t{}".format(key, value) for key, value in stats.items()], args)
@@ -474,7 +628,7 @@ def execute(args):
         paths = [path for path in (files if args.all else notes) if under_path(path, args.path)]
         return emit(paths, paths, args)
     if command == "search":
-        results = search(root, notes, args)
+        results = search(root, notes, args, skips)
         if args.total:
             return emit(len(results), [str(len(results))], args)
         selected = results[:args.limit]
@@ -488,29 +642,45 @@ def execute(args):
         since = parse_since(args.since)
         changed = []
         for path in notes:
-            modified = (root / path).stat().st_mtime
+            info = safe_note(root, path, skips, stat_only=True)
+            if info is None:
+                continue
+            modified = info.st_mtime
             if modified >= since:
                 changed.append((modified, path))
         changed.sort(key=lambda item: (-item[0], item[1]))
         data = []
         lines = []
-        for stamp, path in changed[:args.limit]:
+        failed = 0
+        for stamp, path in changed:
+            if len(data) >= args.limit:
+                break
+            content = safe_note(root, path, skips)
+            if content is None:
+                failed += 1
+                continue
             modified = datetime.fromtimestamp(stamp)
-            chars = len(read_text(root / path))
+            chars = len(content)
             data.append(dict(modified=modified.isoformat(timespec="minutes"), path=path, chars=chars))
             lines.append("{}\t{}\t{}".format(modified.strftime("%Y-%m-%d %H:%M"), path, chars))
-        return emit(data, limit_footer(lines, len(changed), args.limit), args)
+        return emit(data, limit_footer(lines, len(changed) - failed, args.limit), args)
     if command == "tags":
         counts = Counter()
         for path in notes:
-            counts.update(parse_tags(read_text(root / path)))
+            content = safe_note(root, path, skips)
+            if content is not None:
+                counts.update(parse_tags(content))
         data = [dict(tag=tag, notes=count) for tag, count in
                 sorted(counts.items(), key=lambda item: (-item[1], item[0]))]
         return emit(data, ["#{}\t{}".format(item["tag"], item["notes"]) for item in data], args)
 
     path = resolve_note(args.note, notes) if hasattr(args, "note") else None
     if command in ("read", "section", "outline"):
-        content = read_text(root / path)
+        content = safe_note(root, path, skips)
+        if content is None:
+            if command == "outline":
+                return emit([], [], args)
+            return
         if command == "outline":
             data = [{key: h[key] for key in ("level", "text", "line", "chars")}
                     for h in headings(content)]
@@ -526,14 +696,15 @@ def execute(args):
             if command == "section":
                 data["heading"] = args.heading
             return emit(data, [], args)
-        sys.stdout.write(output)
+        stdout_call("write", output)
         return
 
     index = link_index(files)
     if command == "links":
         data = []
         seen = set()
-        for target, markdown in parse_links(read_text(root / path)):
+        content = safe_note(root, path, skips)
+        for target, markdown in parse_links(content or ""):
             if target not in seen:
                 seen.add(target)
                 data.append(dict(target=target, path=resolve_link(target, path, index, markdown)))
@@ -543,8 +714,13 @@ def execute(args):
     incoming = Counter()
     backlinks = Counter()
     unresolved = {}
+    readable = []
     for source in notes:
-        for target, markdown in parse_links(read_text(root / source)):
+        content = safe_note(root, source, skips)
+        if content is None:
+            continue
+        readable.append(source)
+        for target, markdown in parse_links(content):
             destination = resolve_link(target, source, index, markdown)
             if destination is None:
                 item = unresolved.setdefault(target, dict(target=target, count=0, source=source))
@@ -554,7 +730,7 @@ def execute(args):
                 if destination == path:
                     backlinks[source] += 1
     if command == "orphans":
-        data = [note for note in notes if not incoming[note]]
+        data = [note for note in readable if not incoming[note]]
         return emit(data, data, args)
     if command == "backlinks":
         order = sorted(backlinks, key=lambda name: (-backlinks[name], name) if args.counts else (name,))
@@ -626,6 +802,18 @@ def main(argv=None):
         parser.error("--max-chars must be at least 200")
     try:
         execute(args)
+        stdout_call("flush")
+    except BrokenPipeError:
+        # Avoid a second error during interpreter shutdown, including buffered I/O.
+        try:
+            descriptor = os.open(os.devnull, os.O_WRONLY)
+            try:
+                os.dup2(descriptor, sys.stdout.fileno())
+            finally:
+                os.close(descriptor)
+        except (OSError, ValueError, AttributeError):
+            sys.stdout = open(os.devnull, "w", encoding="utf-8")
+        return 0
     except VaultError as error:
         sys.stderr.write("vault-lens: " + str(error) + "\n")
         return error.code

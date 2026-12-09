@@ -47,13 +47,16 @@ python -I vault_lens.py files --path Projects --all
 
 Global options work before or after the command. `--max-chars` defaults to 4000 and must be at least 200. List output keeps whole lines and reports omissions. Reads give a continuation offset. `--json` leaves lists uncapped but still budgets read and section content. Search and changed also accept `--limit`.
 
+Empty lists print `(none)` or `[]` with `--json`; an empty search prints `No matches.`. For `read` and `section`, an offset equal to the content length produces empty text output. An offset beyond the end exits 2, so continue using the reported offset rather than guessing one.
+
 ## Scope file
 
-Put `.vault-lens` at the vault root. Blank lines and comments are ignored. Globs match paths and filenames without case sensitivity. A trailing `/` matches folders; a bare folder name matches at any depth. Later rules win. `!` re-includes a match.
+Put `.vault-lens` at the vault root. Blank lines and comments are ignored. Globs match paths and filenames without case sensitivity. A trailing `/` matches folders; `repos/` matches that folder name at any depth. A leading `/` anchors a rule at the vault root: `/tmp/` excludes the top-level `tmp` folder while keeping `deep/tmp/`. Later rules win. `!` re-includes a match, with `!/tmp/` re-including that root folder.
 
 ```text
 # Skip code folders and logs.
 repos/
+/tmp/
 *.log
 !keep.log
 Archive/
@@ -61,6 +64,8 @@ Archive/
 ```
 
 Excluded folders are pruned. To re-include a file inside one, re-include its parent folders too. Dot names, built-in exclusions, and Obsidian's `userIgnoreFilters` stay excluded. Plain Obsidian filters match path prefixes; `/regex/` filters use regex search. Only Markdown notes are searched. Attachments can be link targets.
+
+Symlinks and Windows junctions are never followed or listed. Unreadable files, stat failures, and folders that cannot be listed are skipped without changing the exit code. Warnings go to stderr as `vault-lens: skipped <vault-relative path>: <reason>`, capped at 20 lines followed by `vault-lens: skipped <k> more` for additional skips.
 
 ## Use it from Claude Code and Codex
 

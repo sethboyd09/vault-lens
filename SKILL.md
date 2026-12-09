@@ -28,7 +28,7 @@ vault-lens search 'dragon "deep lore"' --total
 vault-lens search dragon --context --limit 3
 vault-lens outline Alpha.md
 vault-lens section Alpha.md 'Usage > Detail'
-vault-lens read Alpha.md --offset 1000
+vault-lens read Alpha.md --offset 0
 vault-lens links Alpha.md
 vault-lens backlinks Alpha.md --counts
 vault-lens unresolved --counts
@@ -47,9 +47,15 @@ sensitivity or `--path Projects` to narrow the folder. `changed --since` accepts
 - `--max-chars N`: default 4000, minimum 200. Includes text truncation footers.
 - `--limit N`: maximum search results (default 10) or changed notes (default 20).
 - `--context`: up to three snippets per search result, each at most 160 characters.
-- `--offset N`: continuation position within a note or selected section.
+- `--offset N`: continuation position within a note or selected section. Use the
+  reported continuation offset; an offset beyond the content length exits 2.
 - `--json`: structured output. Lists ignore `--max-chars`; read and section content
   still use it and return `next_offset` when truncated.
 
 Global `--vault`, `--max-chars`, and `--json` work before or after the command.
 Prefer capped text for exploration. Use JSON when structured results are needed.
+
+Empty lists print `(none)` (`[]` with JSON); search prints `No matches.`.
+Unreadable paths are skipped with capped stderr warnings. Symlinks and Windows
+junctions are excluded. In `.vault-lens`, `/tmp/` matches only the root folder;
+`tmp/` matches that folder name at any depth.

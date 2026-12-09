@@ -1,13 +1,17 @@
 """Unit tests; load by filename so discovery also works with Python's -I flag."""
 
 from datetime import datetime, timedelta
+from contextlib import redirect_stderr, redirect_stdout
 import importlib.util
+import io
 import json
+import ntpath
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -37,6 +41,12 @@ class VaultCase(unittest.TestCase):
             capture_output=True, encoding="utf-8", check=False,
         )
 
+    def invoke(self, *args):
+        output, errors = io.StringIO(), io.StringIO()
+        with redirect_stdout(output), redirect_stderr(errors):
+            code = vl.main(["--vault", str(self.root), *args])
+        return code, output.getvalue(), errors.getvalue()
+
 
 class ScopeTests(VaultCase):
     def test_globs_reinclude_and_pruning(self):
@@ -49,7 +59,7 @@ class ScopeTests(VaultCase):
 
         def tracking_walk(*args, **kwargs):
             for item in real_walk(*args, **kwargs):
-                walked.append(Path(item[0]).relative_to(self.root).as_posix())
+                walked.append(os.path.relpath(item[0], vl.fs_path(self.root)).replace(os.sep, "/"))
                 yield item
 
         with patch.object(vl.os, "walk", tracking_walk):
@@ -85,6 +95,53 @@ class ScopeTests(VaultCase):
             if value is not None:
                 self.write(".obsidian/app.json", value)
             self.assertEqual(vl.scan_vault(self.root)[1], ["a.md"])
+
+    def test_links_and_junctions_are_pruned_and_not_listed(self):
+        for path in ("loop/no.md", "junction/no.md", "keep/yes.md", "file.md", "alias.md"):
+            self.write(path)
+        real_islink = os.path.islink
+        with patch.object(vl.os.path, "islink", side_effect=lambda p:
+                          Path(p).name in {"loop", "alias.md"} or real_islink(p)), \
+             patch.object(vl.os.path, "isjunction", create=True,
+                          side_effect=lambda p: Path(p).name == "junction"):
+            files, notes, _ = vl.scan_vault(self.root)
+        self.assertEqual(files, ["file.md", "keep/yes.md"])
+        self.assertEqual(notes, files)
+
+    def test_legacy_windows_reparse_detection(self):
+        with patch.dict(vl.os.path.__dict__), patch.object(vl.os, "name", "nt"), \
+             patch.object(vl.os.path, "islink", return_value=False), \
+             patch.object(vl.os, "lstat", return_value=SimpleNamespace(st_file_attributes=0x400)):
+            vl.os.path.__dict__.pop("isjunction", None)
+            self.assertTrue(vl.is_link("C:\\vault\\junction"))
+            vl.os.lstat.return_value.st_file_attributes = 0
+            self.assertFalse(vl.is_link("C:\\vault\\ordinary.md"))
+
+    def test_windows_extended_paths(self):
+        with patch.object(vl.os, "name", "nt"), patch.object(vl.os, "path", ntpath):
+            self.assertEqual(vl.fs_path("C:\\vault\\a.md"), "\\\\?\\C:\\vault\\a.md")
+            self.assertEqual(vl.fs_path("\\\\server\\share\\a.md"),
+                             "\\\\?\\UNC\\server\\share\\a.md")
+            self.assertEqual(vl.fs_path("\\\\?\\C:\\vault\\a.md"), "\\\\?\\C:\\vault\\a.md")
+
+    def test_root_anchors_and_reinclusion(self):
+        self.write(".vault-lens", "/top/\n/root.md\n/keep.md\n!/keep.md\n")
+        for path in ("top/no.md", "deep/top/yes.md", "root.md", "deep/root.md", "keep.md"):
+            self.write(path)
+        self.assertEqual(vl.scan_vault(self.root)[1],
+                         ["deep/root.md", "deep/top/yes.md", "keep.md"])
+
+    def test_walk_error_is_warned_and_skipped(self):
+        def walk(root, *, followlinks, onerror):
+            self.assertFalse(followlinks)
+            yield root, [], ["good.md"]
+            onerror(PermissionError(13, "permission denied", os.path.join(root, "blocked")))
+
+        with patch.object(vl.os, "walk", walk):
+            code, output, errors = self.invoke("files")
+        self.assertEqual((code, output), (0, "good.md\n"))
+        self.assertIn("vault-lens: skipped blocked: ", errors)
+        self.assertEqual(len(errors.split("\n")), 2)
 
 
 class ParsingTests(unittest.TestCase):
@@ -143,13 +200,54 @@ class ParsingTests(unittest.TestCase):
     def test_frontmatter_tag_forms(self):
         for declaration in (
             "tags: [One, '#Two', THREE/deep]",
-            "tag: One, #Two THREE/deep",
+            "tag: One, '#Two' THREE/deep",
             'tags: "One, #Two THREE/deep"',
             "tags:\n  - One\n  - '#Two'\n  - THREE/deep",
         ):
             with self.subTest(declaration=declaration):
                 text = "---\n" + declaration + "\nother: ignored\n---\n#ONE\n"
                 self.assertEqual(vl.parse_tags(text), {"one", "two", "three/deep"})
+
+    def test_only_lf_ends_lines(self):
+        separators = "\f\v\x85\u2028\u2029"
+        text = "first" + separators + "# Hidden\n# Visible\nneedle\n"
+        self.assertEqual([(h["text"], h["line"]) for h in vl.headings(text)], [("Visible", 2)])
+        self.assertEqual("".join(vl.lf_lines(text)), text)
+        self.assertEqual(len(vl.body_without_code(text)), len(text))
+        self.assertEqual(vl.frontmatter_end("---\fnot a delimiter\n---\n"), 0)
+        self.assertEqual(vl.frontmatter_end("---\na: b\f---\n---\n"), len("---\na: b\f---\n---\n"))
+
+    def test_backticks_pair_within_paragraph_and_unmatched_are_text(self):
+        text = "Press ` key\n\n# Visible\n[[Yes]] #tag\n\nEnd `\n"
+        self.assertEqual(list(vl.parse_links(text)), [("Yes", False)])
+        self.assertEqual(vl.parse_tags(text), {"tag"})
+        self.assertEqual([h["text"] for h in vl.headings(text)], ["Visible"])
+        self.assertEqual(list(vl.parse_links("`[[No]]\n[[Also no]]` [[Yes]]")), [("Yes", False)])
+        self.assertEqual(list(vl.parse_links("`[[One]]\n \t\n[[Two]]`")),
+                         [("One", False), ("Two", False)])
+        # Many distinct unmatched lengths used to rescan all remaining runs.
+        text = " ".join("`" * n for n in range(1, 1600)) + " [[Yes]]"
+        start = __import__("time").perf_counter()
+        self.assertEqual(list(vl.parse_links(text)), [("Yes", False)])
+        self.assertLess(__import__("time").perf_counter() - start, 2.0)
+
+    def test_escaped_wikilink_alias_pipe(self):
+        self.assertEqual(list(vl.parse_links("| [[Note\\|alias]] | ![[Other#part\\|alias]] |")),
+                         [("Note", False), ("Other", False)])
+
+    def test_markdown_link_titles(self):
+        text = ('[a](Note.md "title") [b](Note.md \'title\') [c](Note.md (title)) '
+                '[d](<Some%20Note.md#part> "title") [e](file(1).png) '
+                '[url](https://example.com "title") [self](#part "title")')
+        self.assertEqual(list(vl.parse_links(text)),
+                         [("Note.md", True)] * 3 + [("Some Note.md", True), ("file(1).png", True)])
+
+    def test_yaml_comments_and_inline_tag_cleanup(self):
+        text = ("---\ntags:\n  - One  # comment\n  - '#Two' # another comment\n"
+                "---\n#-- #___ #/ #123 #ok/ #nested/deep/// #_a #1-\n")
+        self.assertEqual(vl.parse_tags(text), {"one", "two", "ok", "nested/deep", "_a", "1-"})
+        self.assertEqual(vl.parse_tags("---\ntag: One, #Two THREE/deep\n---\n"), {"one"})
+        self.assertEqual(vl.parse_tags('---\ntags: [one, two] # comment\n---\n'), {"one", "two"})
 
     def test_snippet_windows_start_middle_end(self):
         for position in (0, 1, 60, 159, 1000, 1994):
@@ -176,6 +274,20 @@ class ParsingTests(unittest.TestCase):
 
 
 class ResolutionTests(unittest.TestCase):
+    def test_nested_note_with_md_suffix(self):
+        self.assertEqual(vl.resolve_note("Solo.MD", ["sub/Solo.md"]), "sub/Solo.md")
+
+    def test_dotted_note_fallback_and_full_name_priority(self):
+        for markdown in (False, True):
+            with self.subTest(markdown=markdown):
+                index = vl.link_index(["sub/Note.v2.md", "sub/Start.md"])
+                self.assertEqual(vl.resolve_link("Note.v2", "sub/Start.md", index, markdown),
+                                 "sub/Note.v2.md")
+                index = vl.link_index(["sub/Note.v2.md", "assets/Note.v2"])
+                self.assertEqual(vl.resolve_link("Note.v2", "sub/Start.md", index, markdown),
+                                 "assets/Note.v2")
+                self.assertIsNone(vl.resolve_link("Missing.v2", "Start.md", index, markdown))
+
     def test_exact_path_precedes_duplicate_basename(self):
         notes = ["Alpha.md", "Projects/Alpha.md", "a/Twin.md", "b/Twin.md"]
         self.assertEqual(vl.resolve_note("Alpha", notes), "Alpha.md")
@@ -241,7 +353,10 @@ class BudgetTests(unittest.TestCase):
         self.assertEqual((len(chunk), truncated, next_offset), (200, True, 220))
         self.assertEqual(vl.budget_content("one\n\n", 0, 200), ("one\n\n", False, None))
         self.assertEqual(vl.budget_content("one", 0, 200), ("one\n", False, None))
-        self.assertEqual(vl.budget_content("one", 99, 200), ("\n", False, None))
+        self.assertEqual(vl.budget_content("one", 3, 200), ("", False, None))
+        with self.assertRaisesRegex(vl.VaultError, "offset 99 is past the end \\(3 chars\\)") as error:
+            vl.budget_content("one", 99, 200)
+        self.assertEqual(error.exception.code, 2)
 
 
 class SinceTests(unittest.TestCase):
@@ -260,13 +375,85 @@ class SinceTests(unittest.TestCase):
 
 
 class CommandTests(VaultCase):
+    def test_unreadable_notes_are_skipped_in_every_reader(self):
+        self.write("bad.md", "needle [[Missing]] #bad")
+        self.write("good.md", "needle #good\n# Heading\n")
+        real_read = vl.read_text
+
+        def read(path):
+            if Path(path).name == "bad.md":
+                raise PermissionError("permission denied")
+            return real_read(path)
+
+        commands = [("search", "needle"), ("changed",), ("tags",), ("read", "bad"),
+                    ("outline", "bad"), ("section", "bad", "Heading"), ("links", "bad"),
+                    ("backlinks", "good"), ("unresolved",), ("orphans",)]
+        with patch.object(vl, "read_text", side_effect=read):
+            for command in commands:
+                with self.subTest(command=command):
+                    code, output, errors = self.invoke(*command)
+                    self.assertEqual(code, 0)
+                    self.assertEqual(errors, "vault-lens: skipped bad.md: permission denied\n")
+                    self.assertNotIn("bad.md", output)
+                    self.assertNotIn("Missing", output)
+
+    def test_stat_error_and_warning_limit(self):
+        for i in range(23):
+            self.write("bad{:02}.md".format(i))
+        real_stat = vl.os.stat
+
+        def stat(path, *args, **kwargs):
+            if Path(path).name.startswith("bad"):
+                raise PermissionError("stat denied")
+            return real_stat(path, *args, **kwargs)
+
+        with patch.object(vl.os, "stat", side_effect=stat):
+            code, output, errors = self.invoke("changed")
+        self.assertEqual((code, output), (0, "(none)\n"))
+        self.assertEqual(len(errors.rstrip("\n").split("\n")), 21)
+        self.assertTrue(errors.endswith("vault-lens: skipped 3 more\n"))
+
+    def test_search_counts_only_lf_lines(self):
+        self.write("a.md", "page\fmore\u2028text\nneedle\n")
+        code, output, errors = self.invoke("search", "needle", "--context")
+        self.assertEqual((code, errors), (0, ""))
+        self.assertIn("  2: needle\n", output)
+
+    def test_closed_stdout_exits_quietly(self):
+        for size in (1, 100000):
+            with self.subTest(size=size):
+                self.write("a.md", "x" * size)
+                process = subprocess.Popen(
+                    [sys.executable, "-I", str(ROOT / "vault_lens.py"),
+                     "--vault", str(self.root), "read", "a", "--max-chars", "200000"],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                process.stdout.close()
+                process.stdout = None
+                _, errors = process.communicate(timeout=10)
+                self.assertEqual((process.returncode, errors), (0, b""))
+
+    def test_empty_lists_and_offsets(self):
+        self.write("a.md", "# Title\n")
+        for command in (("files", "--path", "missing"), ("links", "a"), ("backlinks", "a"),
+                        ("unresolved",), ("tags",), ("changed", "--since", "0m")):
+            with self.subTest(command=command):
+                self.assertEqual(self.invoke(*command)[:2], (0, "(none)\n"))
+                self.assertEqual(self.invoke("--json", *command)[:2], (0, "[]\n"))
+        for command in (("read", "a"), ("section", "a", "Title")):
+            with self.subTest(command=command):
+                self.assertEqual(self.invoke(*command, "--offset", "8")[:2], (0, ""))
+                code, _, errors = self.invoke(*command, "--offset", "9")
+                self.assertEqual(code, 2)
+                self.assertEqual(errors, "vault-lens: offset 9 is past the end (8 chars)\n")
+
     def test_no_vault_discovery_and_explicit_precedence(self):
         # Mock the directory tree: this checkout itself lives inside a real vault.
         current = unittest.mock.MagicMock()
         current.resolve.return_value = current
         current.parents = []
         (current / ".obsidian").is_dir.return_value = False
-        with patch.dict(os.environ, {}, clear=True), patch.object(vl.Path, "cwd", return_value=current):
+        with patch.dict(os.environ, {}, clear=True), patch.object(vl.Path, "cwd", return_value=current), \
+             patch.object(vl.Path, "is_dir", return_value=False):
             with self.assertRaisesRegex(vl.VaultError, "no vault found") as error:
                 vl.find_vault()
         self.assertEqual(error.exception.code, 2)
